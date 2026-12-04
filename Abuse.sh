@@ -1,260 +1,715 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# Salarvand Hetzner Abuse IP blocker
+# Safe, atomic, reversible ipset/iptables management for Debian/Ubuntu.
+set -Eeuo pipefail
+export LC_ALL=C
 
-# Exit on error
-set -e
+STATE_DIR="${AS_ABUSE_STATE_DIR:-/etc/Salarvand/Hetzner_Abuse}"
+BLOCK_SET="${AS_ABUSE_BLOCK_SET:-AS_Blocker}"
+ALLOW_SET="${AS_ABUSE_ALLOW_SET:-AS_Allow}"
+IPSET_CONF="${AS_ABUSE_IPSET_CONF:-/etc/ipset.conf}"
+IPTABLES_RULES="${AS_ABUSE_IPTABLES_RULES:-/etc/iptables/rules.v4}"
+LOG_FILE="${AS_ABUSE_LOG_FILE:-/var/log/salarvand-hetzner-abuse.log}"
+LOCK_FILE="${AS_ABUSE_LOCK_FILE:-/run/lock/salarvand-hetzner-abuse.lock}"
+CRON_FILE="${AS_ABUSE_CRON_FILE:-/etc/cron.d/salarvand-hetzner-abuse}"
+SYSTEMD_UNIT="${AS_ABUSE_SYSTEMD_UNIT:-/etc/systemd/system/salarvand-hetzner-abuse.service}"
+INSTALLED_SCRIPT="${AS_ABUSE_INSTALLED_SCRIPT:-$STATE_DIR/Abuse.sh}"
+EXCLUDE_FILE="${AS_ABUSE_EXCLUDE_FILE:-$STATE_DIR/exclude.list}"
+PROFILE_FILE="${AS_ABUSE_PROFILE_FILE:-$STATE_DIR/profile}"
+DISABLED_FILE="${AS_ABUSE_DISABLED_FILE:-$STATE_DIR/disabled}"
+IP_LIST_BASE_URL="${AS_ABUSE_IP_LIST_BASE_URL:-https://raw.githubusercontent.com/Salarvand-Education/Hetzner-Abuse/main}"
+IP_LIST_URL="${AS_ABUSE_IP_LIST_URL:-$IP_LIST_BASE_URL/Ips.txt}"
+IP_LIST_LITE_URL="${AS_ABUSE_IP_LIST_LITE_URL:-$IP_LIST_BASE_URL/Ips-lite.txt}"
+IP_LIST_FULL_URL="${AS_ABUSE_IP_LIST_FULL_URL:-$IP_LIST_BASE_URL/Ips-full.txt}"
 
-# Function to log messages with color and detailed information
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m'
+
 log() {
-    local COLOR_RESET='\033[0m'
-    local COLOR_RED='\033[0;31m'
-    local COLOR_GREEN='\033[0;32m'
-    local COLOR_YELLOW='\033[0;33m'
-    local COLOR_BLUE='\033[0;34m'
-    local TIMESTAMP=$(date +"%Y-%m-%d %H:%M:%S")
-    local LOG_LEVEL=$1
-    local MESSAGE=$2
-
-    case $LOG_LEVEL in
-        ERROR)
-            echo -e "${COLOR_RED}[${TIMESTAMP}] [ERROR] ${MESSAGE}${COLOR_RESET}"
-            ;;
-        SUCCESS)
-            echo -e "${COLOR_GREEN}[${TIMESTAMP}] [SUCCESS] ${MESSAGE}${COLOR_RESET}"
-            ;;
-        INFO)
-            echo -e "${COLOR_BLUE}[${TIMESTAMP}] [INFO] ${MESSAGE}${COLOR_RESET}"
-            ;;
-        WARNING)
-            echo -e "${COLOR_YELLOW}[${TIMESTAMP}] [WARNING] ${MESSAGE}${COLOR_RESET}"
-            ;;
-        *)
-            echo -e "[${TIMESTAMP}] [UNKNOWN] ${MESSAGE}${COLOR_RESET}"
-            ;;
+    local level="$1"
+    shift
+    local timestamp
+    timestamp=$(date '+%Y-%m-%d %H:%M:%S')
+    case "$level" in
+        ERROR)   echo -e "${RED}[$timestamp] [ERROR]${NC} $*" >&2 ;;
+        SUCCESS) echo -e "${GREEN}[$timestamp] [OK]${NC} $*" ;;
+        WARNING) echo -e "${YELLOW}[$timestamp] [WARNING]${NC} $*" ;;
+        INFO)    echo -e "${BLUE}[$timestamp] [INFO]${NC} $*" ;;
+        *)       echo -e "[$timestamp] $*" ;;
     esac
 }
 
-# Cleanup function
-cleanup() {
-    log "INFO" "Cleaning up temporary files..."
-    rm -f /tmp/Ips.txt
-    log "SUCCESS" "Cleanup completed."
+valid_ipv4() {
+    local ip="${1:-}" octet
+    local -a octets
+    [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    IFS='.' read -r -a octets <<<"$ip"
+    [[ ${#octets[@]} -eq 4 ]] || return 1
+    for octet in "${octets[@]}"; do
+        [[ "$octet" =~ ^[0-9]{1,3}$ ]] || return 1
+        (( 10#$octet <= 255 )) || return 1
+    done
 }
-trap cleanup EXIT
 
-# Function to check root privileges
-check_root() {
-    if [ "$EUID" -ne 0 ]; then
-        log "ERROR" "This script must be run as root or with sudo privileges."
+normalize_entry() {
+    local entry="${1//[[:space:]]/}"
+    local ip bits
+    [[ -n "$entry" ]] || return 1
+    if [[ "$entry" != */* ]]; then
+        entry="$entry/32"
+    fi
+    ip="${entry%/*}"
+    bits="${entry##*/}"
+    valid_ipv4 "$ip" || return 1
+    [[ "$bits" =~ ^[0-9]{1,2}$ ]] || return 1
+    (( 10#$bits <= 32 )) || return 1
+    printf '%s/%s\n' "$ip" "$((10#$bits))"
+}
+
+is_non_global_entry() {
+    local entry="$1" ip="${1%/*}" bits="${1##*/}" second
+    [[ "$bits" =~ ^[0-9]+$ ]] || return 0
+    # Reject default routes and extremely broad prefixes that could blackhole
+    # most of the Internet if an upstream list is ever corrupted.
+    (( 10#$bits < 8 )) && return 0
+    second=$(cut -d. -f2 <<<"$ip")
+    case "$ip" in
+        0.*|10.*|127.*|169.254.*|192.168.*|224.*|240.*|255.255.255.255) return 0 ;;
+        172.*)
+            (( 10#$second >= 16 && 10#$second <= 31 )) && return 0
+            ;;
+        100.*)
+            (( 10#$second >= 64 && 10#$second <= 127 )) && return 0
+            ;;
+        192.0.0.*|192.0.2.*|198.18.*|198.19.*|198.51.100.*|203.0.113.*) return 0 ;;
+    esac
+    return 1
+}
+
+require_root() {
+    if [[ "${AS_ABUSE_SKIP_ROOT_CHECK:-0}" != "1" ]] && [[ ${EUID:-$(id -u)} -ne 0 ]]; then
+        log ERROR "This script must be run as root. Use: sudo bash Abuse.sh"
         exit 1
-    else
-        log "INFO" "Root privileges confirmed."
     fi
 }
 
-# Check and install dependencies
+ensure_state_dir() {
+    mkdir -p "$STATE_DIR"
+    touch "$EXCLUDE_FILE"
+}
+
+acquire_lock() {
+    mkdir -p "$(dirname "$LOCK_FILE")"
+    exec 9>"$LOCK_FILE"
+    if ! flock -n 9; then
+        log ERROR "Another Hetzner Abuse operation is already running."
+        exit 1
+    fi
+}
+
+apt_update_visible() {
+    local tmp log_target="${AS_ABUSE_APT_LOG:-/var/log/salarvand-apt-update.log}"
+    tmp=$(mktemp)
+    log INFO "Running apt-get update (full output is shown; no errors are hidden)..."
+    if apt-get update 2>&1 | tee "$tmp"; then
+        cp -f "$tmp" "$log_target" 2>/dev/null || true
+        rm -f "$tmp"
+        return 0
+    fi
+
+    log WARNING "apt-get update failed. Retrying once with IPv4 forced..."
+    if apt-get -o Acquire::ForceIPv4=true update 2>&1 | tee -a "$tmp"; then
+        cp -f "$tmp" "$log_target" 2>/dev/null || true
+        rm -f "$tmp"
+        log SUCCESS "apt-get update succeeded with IPv4 forced."
+        return 0
+    fi
+
+    cp -f "$tmp" "$log_target" 2>/dev/null || true
+    log ERROR "apt-get update failed. The real APT error is shown above."
+    log ERROR "Full log: $log_target"
+    echo "----- Last APT output -----" >&2
+    tail -n 40 "$tmp" >&2 || true
+    echo "---------------------------" >&2
+    if ! getent hosts deb.debian.org >/dev/null 2>&1 && ! getent hosts archive.ubuntu.com >/dev/null 2>&1; then
+        log ERROR "DNS resolution also failed. Check /etc/resolv.conf and the server network."
+    fi
+    log ERROR "Check APT sources under /etc/apt/sources.list and /etc/apt/sources.list.d/."
+    rm -f "$tmp"
+    return 1
+}
+
 install_dependencies() {
-    log "INFO" "Checking and installing required dependencies..."
+    local missing=()
+    command -v ipset >/dev/null 2>&1 || missing+=(ipset)
+    command -v iptables >/dev/null 2>&1 || missing+=(iptables)
+    command -v curl >/dev/null 2>&1 || missing+=(curl)
+    command -v flock >/dev/null 2>&1 || missing+=(util-linux)
+    command -v ip >/dev/null 2>&1 || missing+=(iproute2)
+    command -v crontab >/dev/null 2>&1 || missing+=(cron)
 
-    # Update package list
-    if ! apt-get update > /dev/null 2>&1; then
-        log "ERROR" "Failed to update package list. Please check your internet connection."
-        exit 1
+    if [[ ${#missing[@]} -eq 0 ]]; then
+        log INFO "Required dependencies are already installed."
+        return 0
     fi
 
-    # Install ipset
-    if ! command -v ipset >/dev/null 2>&1; then
-        log "INFO" "ipset is not installed. Installing it now..."
-        if ! apt-get install -y ipset > /dev/null 2>&1; then
-            log "ERROR" "Failed to install ipset. Please install it manually."
-            exit 1
-        fi
-        log "SUCCESS" "ipset installed successfully."
-    else
-        log "INFO" "ipset is already installed."
-    fi
+    log INFO "Missing packages: ${missing[*]}"
+    apt_update_visible
+    DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing[@]}"
+    log SUCCESS "Required dependencies installed."
+}
 
-    # Install curl
-    if ! command -v curl >/dev/null 2>&1; then
-        log "INFO" "curl is not installed. Installing it now..."
-        if ! apt-get install -y curl > /dev/null 2>&1; then
-            log "ERROR" "Failed to install curl. Please install it manually."
-            exit 1
+ensure_runtime() {
+    local cmd
+    for cmd in ipset iptables curl flock; do
+        if ! command -v "$cmd" >/dev/null 2>&1; then
+            log ERROR "Required command '$cmd' is missing. Run the installer once interactively."
+            return 1
         fi
-        log "SUCCESS" "curl installed successfully."
-    else
-        log "INFO" "curl is already installed."
+    done
+}
+
+fetch_ip_list() {
+    local url="$1" destination="$2"
+    if ! curl -fsSL --retry 3 --retry-delay 2 "$url" -o "$destination"; then
+        log ERROR "Failed to download the IP list: $url"
+        return 1
+    fi
+    if [[ ! -s "$destination" ]]; then
+        log ERROR "The downloaded IP list is empty."
+        return 1
     fi
 }
 
-# Fetch IP ranges
-fetch_ip_ranges() {
-    log "INFO" "Fetching IP ranges from remote server..."
-    if ! curl -s --retry 3 --retry-delay 5 'https://raw.githubusercontent.com/Salarvand-Education/Hetzner-Abuse/main/Ips.txt' -o /tmp/Ips.txt; then
-        log "ERROR" "Failed to fetch the IP list from remote server."
-        log "ERROR" "Please check your internet connection and try again."
-        exit 1
+ensure_ipsets() {
+    ipset create "$BLOCK_SET" hash:net family inet -exist
+    ipset create "$ALLOW_SET" hash:net family inet -exist
+}
+
+add_allow_entry() {
+    local entry
+    entry=$(normalize_entry "${1:-}") || return 1
+    ipset add "$ALLOW_SET" "$entry" -exist
+}
+
+sync_allowlist() {
+    ensure_ipsets
+    local entry cidr nameserver client_ip
+
+    # RFC1918, CGNAT, loopback, link-local, multicast and documentation ranges
+    # must never become unreachable because of an upstream list update.
+    for entry in \
+        0.0.0.0/32 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 \
+        169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 \
+        192.0.0.0/24 192.0.2.0/24 198.18.0.0/15 \
+        198.51.100.0/24 203.0.113.0/24 224.0.0.0/4 240.0.0.0/4
+    do
+        add_allow_entry "$entry" || true
+    done
+
+    # Preserve access to local addresses, connected networks and gateways.
+    if command -v ip >/dev/null 2>&1; then
+        while read -r cidr; do
+            if [[ -n "$cidr" ]]; then add_allow_entry "$cidr" || true; fi
+        done < <(ip -4 -o addr show scope global 2>/dev/null | awk '{print $4}' || true)
+
+        while read -r cidr; do
+            if [[ -n "$cidr" ]]; then add_allow_entry "$cidr" || true; fi
+        done < <(ip -4 route show scope link 2>/dev/null | awk '{print $1}' || true)
+
+        while read -r cidr; do
+            if [[ -n "$cidr" ]]; then add_allow_entry "$cidr/32" || true; fi
+        done < <(ip -4 route show default 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i == "via") print $(i+1)}' || true)
+    fi
+
+    # Keep DNS and the current SSH administrator reachable.
+    if [[ -r /etc/resolv.conf ]]; then
+        while read -r nameserver; do
+            if valid_ipv4 "$nameserver"; then add_allow_entry "$nameserver/32" || true; fi
+        done < <(awk '/^[[:space:]]*nameserver[[:space:]]+/ {print $2}' /etc/resolv.conf 2>/dev/null || true)
+    fi
+    if [[ -n "${SSH_CONNECTION:-}" ]]; then
+        client_ip=$(awk '{print $1}' <<<"$SSH_CONNECTION")
+        if valid_ipv4 "$client_ip"; then add_allow_entry "$client_ip/32" || true; fi
+    fi
+
+    # User-managed exceptions are persistent and survive list updates.
+    if [[ -f "$EXCLUDE_FILE" ]]; then
+        while read -r entry; do
+            entry="${entry%%#*}"
+            [[ -n "${entry//[[:space:]]/}" ]] || continue
+            add_allow_entry "$entry" || log WARNING "Ignored invalid exception: $entry"
+        done < "$EXCLUDE_FILE"
     fi
 }
 
-# Block IP ranges using ipset
-block_ip_ranges() {
-    log "INFO" "Starting IP range blocking procedure..."
+remove_firewall_rules() {
+    local -a allow_rule drop_rule
+    allow_rule=(-m set --match-set "$ALLOW_SET" dst -j ACCEPT -m comment --comment 'Salarvand Hetzner Abuse allow')
+    drop_rule=(-m set --match-set "$BLOCK_SET" dst -m conntrack --ctstate NEW -j DROP -m comment --comment 'Salarvand Hetzner Abuse block')
+    while iptables -C OUTPUT "${allow_rule[@]}" 2>/dev/null; do iptables -D OUTPUT "${allow_rule[@]}"; done
+    while iptables -C OUTPUT "${drop_rule[@]}" 2>/dev/null; do iptables -D OUTPUT "${drop_rule[@]}"; done
+    # Remove the legacy rule, which also dropped established response traffic.
+    while iptables -C OUTPUT -m set --match-set "$BLOCK_SET" dst -j DROP 2>/dev/null; do
+        iptables -D OUTPUT -m set --match-set "$BLOCK_SET" dst -j DROP
+    done
+}
 
-    # Create ipset
-    if ! ipset list AS_Blocker >/dev/null 2>&1; then
-        ipset create AS_Blocker hash:net
-        log "INFO" "Created new ipset for blocked ranges (AS_Blocker)."
-    else
-        ipset flush AS_Blocker
-        log "INFO" "Flushed existing ipset for blocked ranges (AS_Blocker)."
+ensure_firewall_rules() {
+    local -a allow_rule drop_rule
+    allow_rule=(-m set --match-set "$ALLOW_SET" dst -j ACCEPT -m comment --comment 'Salarvand Hetzner Abuse allow')
+    drop_rule=(-m set --match-set "$BLOCK_SET" dst -m conntrack --ctstate NEW -j DROP -m comment --comment 'Salarvand Hetzner Abuse block')
+
+    # Reinsert in a fixed order so exceptions always precede the drop rule.
+    while iptables -C OUTPUT "${allow_rule[@]}" 2>/dev/null; do iptables -D OUTPUT "${allow_rule[@]}"; done
+    while iptables -C OUTPUT "${drop_rule[@]}" 2>/dev/null; do iptables -D OUTPUT "${drop_rule[@]}"; done
+    while iptables -C OUTPUT -m set --match-set "$BLOCK_SET" dst -j DROP 2>/dev/null; do
+        iptables -D OUTPUT -m set --match-set "$BLOCK_SET" dst -j DROP
+    done
+
+    iptables -I OUTPUT 1 "${allow_rule[@]}"
+    iptables -I OUTPUT 2 "${drop_rule[@]}"
+}
+
+persist_state() {
+    mkdir -p "$(dirname "$IPSET_CONF")" "$(dirname "$IPTABLES_RULES")"
+    ipset save > "$IPSET_CONF"
+    iptables-save > "$IPTABLES_RULES"
+}
+
+apply_blocklist() {
+    local profile="${1:-safe}" interactive="${2:-1}" url tmp_list tmp_set entry
+    local valid=0 skipped=0 total=0
+
+    case "$profile" in
+        safe|full) url="$IP_LIST_URL" ;;
+        lite)      url="$IP_LIST_LITE_URL" ;;
+        custom)    url="$IP_LIST_FULL_URL" ;;
+        *) log ERROR "Unknown profile: $profile"; return 2 ;;
+    esac
+    if [[ "$profile" == "full" ]]; then
+        url="$IP_LIST_FULL_URL"
     fi
 
-    # Add IP ranges to ipset
-    log "INFO" "Adding IP ranges to ipset (AS_Blocker)..."
-    while IFS= read -r range; do
-        if [[ -n "$range" && ! "$range" =~ ^[[:space:]]*# && "$range" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+$ ]]; then
-            ipset add AS_Blocker "$range"
-            log "INFO" "Blocked range: $range"
+    ensure_runtime
+    ensure_state_dir
+    sync_allowlist
+
+    tmp_list=$(mktemp)
+    tmp_set="${BLOCK_SET}_tmp$$"
+    ipset destroy "$tmp_set" 2>/dev/null || true
+    ipset create "$tmp_set" hash:net family inet
+
+    log INFO "Downloading the '$profile' IP list..."
+    if ! fetch_ip_list "$url" "$tmp_list"; then
+        ipset destroy "$tmp_set" 2>/dev/null || true
+        rm -f "$tmp_list"
+        return 1
+    fi
+
+    while IFS= read -r entry || [[ -n "$entry" ]]; do
+        entry="${entry%%#*}"
+        entry="${entry//[[:space:]]/}"
+        [[ -n "$entry" ]] || continue
+        ((total += 1))
+        if ! entry=$(normalize_entry "$entry"); then
+            ((skipped += 1))
+            continue
         fi
-    done < /tmp/Ips.txt
+        if is_non_global_entry "$entry"; then
+            ((skipped += 1))
+            continue
+        fi
+        if ipset add "$tmp_set" "$entry" -exist 2>/dev/null; then
+            ((valid += 1))
+        else
+            ((skipped += 1))
+        fi
+    done < "$tmp_list"
+    rm -f "$tmp_list"
 
-    # Add iptables rule
-    if ! iptables -C OUTPUT -m set --match-set AS_Blocker dst -j DROP >/dev/null 2>&1; then
-        iptables -I OUTPUT -m set --match-set AS_Blocker dst -j DROP
-        log "INFO" "Added iptables rule for blocked ranges (AS_Blocker)."
+    if (( valid == 0 )); then
+        log ERROR "No valid global IPv4 ranges were found; the active blocklist was not changed."
+        ipset destroy "$tmp_set" 2>/dev/null || true
+        return 1
     fi
 
-    # Ensure /etc/iptables directory exists
-    if [ ! -d /etc/iptables ]; then
-        log "INFO" "/etc/iptables directory does not exist. Creating it now..."
-        mkdir -p /etc/iptables
-        chmod 755 /etc/iptables
+    # Atomic replacement: there is no flush window, and entries removed from
+    # the upstream list disappear from the active set as well.
+    ipset swap "$tmp_set" "$BLOCK_SET"
+    ipset destroy "$tmp_set"
+    rm -f "$DISABLED_FILE"
+    ensure_firewall_rules
+    persist_state
+    printf '%s\n' "$profile" > "$PROFILE_FILE"
+
+    log SUCCESS "Applied $valid ranges atomically ($skipped skipped, $total read)."
+    log SUCCESS "Private/local/gateway/DNS/SSH-client exceptions and established return traffic are protected."
+    if [[ "$interactive" == "1" && -t 0 ]]; then
+        read -r -p "Press Enter to return to the menu..."
     fi
-
-    # Ensure rules.v4 file exists
-    if [ ! -f /etc/iptables/rules.v4 ]; then
-        log "INFO" "/etc/iptables/rules.v4 does not exist. Creating it now..."
-        touch /etc/iptables/rules.v4
-        chmod 644 /etc/iptables/rules.v4
-    fi
-
-    # Save rules
-    ipset save > /etc/ipset.conf
-    iptables-save > /etc/iptables/rules.v4
-    log "SUCCESS" "All IP ranges have been successfully blocked."
-
-    # Show success message and wait for user input
-    clear
-    echo -e "\033[0;32m=== SUCCESS ===\033[0m"
-    echo -e "\033[0;32mAll IP ranges have been successfully blocked.\033[0m"
-    echo -e "\033[0;32mPress Enter to return to the main menu...\033[0m"
-    read -p ""
 }
 
-# Setup automatic updates
-setup_auto_updates() {
-    log "INFO" "Setting up automatic updates..."
-
-    # Ensure /etc/Salarvand/Hetzner_Abuse directory exists
-    if [ ! -d /etc/Salarvand/Hetzner_Abuse ]; then
-        log "INFO" "/etc/Salarvand/Hetzner_Abuse directory does not exist. Creating it now..."
-        mkdir -p /etc/Salarvand/Hetzner_Abuse
-        chmod 755 /etc/Salarvand/Hetzner_Abuse
+remove_legacy_cron() {
+    local current
+    current=$(crontab -l 2>/dev/null || true)
+    if grep -Fq '/etc/Salarvand/Hetzner_Abuse/AS-Def.sh' <<<"$current"; then
+        grep -Fv '/etc/Salarvand/Hetzner_Abuse/AS-Def.sh' <<<"$current" | crontab - || true
+        log INFO "Removed the legacy AS-Def.sh cron entry."
     fi
+}
 
-    # Create AS-Def.sh script in the new directory
-    if [ ! -f /etc/Salarvand/Hetzner_Abuse/AS-Def.sh ]; then
-        cat > /etc/Salarvand/Hetzner_Abuse/AS-Def.sh <<'EOF'
-#!/bin/bash
-set -e
-exec 1> >(logger -s -t $(basename \$0))
-IP_LIST=\$(curl -s --retry 3 --retry-delay 5 'https://raw.githubusercontent.com/Salarvand-Education/Hetzner-Abuse/main/Ips.txt')
-if [ -n "\$IP_LIST" ]; then
-while IFS= read -r RANGE; do
-if [[ -n "\$RANGE" && ! "\$RANGE" =~ ^[[:space:]]*# && "\$RANGE" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+$ ]]; then
-ipset add AS_Blocker "\$RANGE"
-fi
-done <<< "\$IP_LIST"
-ipset save > /etc/ipset.conf
-# Ensure /etc/iptables directory exists
-if [ ! -d /etc/iptables ]; then
-mkdir -p /etc/iptables
-chmod 755 /etc/iptables
-fi
-# Ensure rules.v4 file exists
-if [ ! -f /etc/iptables/rules.v4 ]; then
-touch /etc/iptables/rules.v4
-chmod 644 /etc/iptables/rules.v4
-fi
-iptables-save > /etc/iptables/rules.v4
-fi
+write_systemd_service() {
+    mkdir -p "$(dirname "$SYSTEMD_UNIT")"
+    cat > "$SYSTEMD_UNIT" <<EOF
+[Unit]
+Description=Salarvand Hetzner Abuse firewall restore
+Wants=network-pre.target
+After=network-pre.target
+Before=network.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash $INSTALLED_SCRIPT --restore
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
 EOF
-        chmod +x /etc/Salarvand/Hetzner_Abuse/AS-Def.sh
-        log "SUCCESS" "Created and configured AS-Def.sh in /etc/Salarvand/Hetzner_Abuse/."
-    else
-        log "INFO" "AS-Def.sh already exists in /etc/Salarvand/Hetzner_Abuse/, skipping creation."
+    if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl enable salarvand-hetzner-abuse.service >/dev/null 2>&1 || true
     fi
-
-    # Setup cron job to run the script from the new directory every 10 minutes
-    log "INFO" "Setting up cron job for automatic updates..."
-    CRON_JOB="*/10 * * * * /etc/Salarvand/Hetzner_Abuse/AS-Def.sh >> /var/log/as-def.log 2>&1"
-    if ! (crontab -l 2>/dev/null | grep -Fxq "$CRON_JOB"); then
-        (crontab -l 2>/dev/null; echo "$CRON_JOB") | crontab -
-        log "SUCCESS" "Auto-update configured to run every 10 minutes."
-    else
-        log "INFO" "Cron job already exists, skipping setup."
-    fi
-
-    # Show success message and wait for user input
-    clear
-    echo -e "\033[0;32m=== SUCCESS ===\033[0m"
-    echo -e "\033[0;32mAutomatic updates have been successfully configured.\033[0m"
-    echo -e "\033[0;32mThe AS-Def.sh script will run every 10 minutes via cron.\033[0m"
-    echo -e "\033[0;32mPress Enter to return to the main menu...\033[0m"
-    read -p ""
 }
 
-# Main menu function
+setup_auto_updates() {
+    local source_path="${AS_ABUSE_SOURCE_PATH:-}" flock_bin
+    ensure_state_dir
+    if [[ -z "$source_path" ]]; then
+        source_path=$(mktemp)
+        log INFO "Downloading the updater..."
+        curl -fsSL --retry 3 --retry-delay 2 "${IP_LIST_BASE_URL}/Abuse.sh" -o "$source_path"
+    fi
+    [[ -s "$source_path" ]]
+    bash -n "$source_path"
+    cp -f "$source_path" "$INSTALLED_SCRIPT"
+    chmod 700 "$INSTALLED_SCRIPT"
+    [[ -n "${AS_ABUSE_SOURCE_PATH:-}" ]] || rm -f "$source_path"
+
+    flock_bin=$(command -v flock)
+    mkdir -p "$(dirname "$CRON_FILE")"
+    cat > "$CRON_FILE" <<EOF
+SHELL=/bin/bash
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+*/10 * * * * root $flock_bin -n $LOCK_FILE /bin/bash $INSTALLED_SCRIPT --update >> $LOG_FILE 2>&1
+EOF
+    chmod 644 "$CRON_FILE"
+    remove_legacy_cron
+    write_systemd_service
+    log SUCCESS "Automatic updates are enabled every 10 minutes with atomic list replacement."
+    log INFO "Updater log: $LOG_FILE"
+    if [[ -t 0 ]]; then
+        read -r -p "Press Enter to return to the menu..."
+    fi
+}
+
+restore_state() {
+    require_root
+    ensure_state_dir
+    ensure_runtime
+    if [[ -f "$DISABLED_FILE" ]]; then
+        remove_firewall_rules
+        ensure_ipsets
+        ipset flush "$BLOCK_SET"
+        log INFO "Hetzner Abuse blocking is disabled; access remains restored."
+        return 0
+    fi
+    if [[ -s "$IPSET_CONF" ]]; then
+        ipset restore -exist < "$IPSET_CONF"
+    fi
+    ensure_ipsets
+    sync_allowlist
+    ensure_firewall_rules
+    log SUCCESS "Saved ipsets and firewall rules restored."
+}
+
+show_status() {
+    local block_count="0" allow_count="0" profile="not configured" auto="disabled" state="enabled"
+    if ipset list "$BLOCK_SET" -terse >/dev/null 2>&1; then
+        block_count=$(ipset list "$BLOCK_SET" -terse | awk -F: '/^Number of entries/ {gsub(/ /, "", $2); print $2}')
+    fi
+    if ipset list "$ALLOW_SET" -terse >/dev/null 2>&1; then
+        allow_count=$(ipset list "$ALLOW_SET" -terse | awk -F: '/^Number of entries/ {gsub(/ /, "", $2); print $2}')
+    fi
+    [[ -f "$PROFILE_FILE" ]] && profile=$(cat "$PROFILE_FILE")
+    [[ -f "$CRON_FILE" ]] && auto="enabled (every 10 minutes)"
+    [[ -f "$DISABLED_FILE" ]] && state="disabled"
+
+    echo -e "${BLUE}=== Hetzner Abuse Status ===${NC}"
+    echo "State:                 $state"
+    echo "Profile:               $profile"
+    echo "Blocked ranges:        $block_count"
+    echo "Allowed exceptions:    $allow_count"
+    echo "Automatic updates:     $auto"
+    echo "Exceptions file:       $EXCLUDE_FILE"
+    echo "Log file:              $LOG_FILE"
+    echo
+    echo "User exceptions:"
+    if [[ -s "$EXCLUDE_FILE" ]]; then
+        sed '/^[[:space:]]*#/d; /^[[:space:]]*$/d' "$EXCLUDE_FILE"
+    else
+        echo "  (none)"
+    fi
+}
+
+add_exception() {
+    local entry="${1:-}"
+    ensure_runtime
+    ensure_state_dir
+    if [[ -z "$entry" ]]; then
+        read -r -p "IP or CIDR to remove from blocking (example 1.2.3.4 or 1.2.3.0/24): " entry
+    fi
+    if ! entry=$(normalize_entry "$entry"); then
+        log ERROR "Invalid IPv4 address or CIDR."
+        return 1
+    fi
+    ensure_ipsets
+    sync_allowlist
+    add_allow_entry "$entry"
+    if ! grep -Fxq "$entry" "$EXCLUDE_FILE" 2>/dev/null; then
+        printf '%s\n' "$entry" >> "$EXCLUDE_FILE"
+    fi
+    ensure_firewall_rules
+    persist_state
+    log SUCCESS "$entry is now allowed and will survive automatic updates."
+}
+
+remove_exception() {
+    local entry="${1:-}" tmp
+    ensure_runtime
+    ensure_state_dir
+    if [[ -z "$entry" ]]; then
+        echo "Current user exceptions:"
+        sed '/^[[:space:]]*#/d; /^[[:space:]]*$/d' "$EXCLUDE_FILE" 2>/dev/null || true
+        read -r -p "IP or CIDR to remove from exceptions: " entry
+    fi
+    if ! entry=$(normalize_entry "$entry"); then
+        log ERROR "Invalid IPv4 address or CIDR."
+        return 1
+    fi
+    tmp=$(mktemp)
+    grep -Fvx "$entry" "$EXCLUDE_FILE" > "$tmp" 2>/dev/null || true
+    cat "$tmp" > "$EXCLUDE_FILE"
+    rm -f "$tmp"
+    ipset del "$ALLOW_SET" "$entry" 2>/dev/null || true
+    sync_allowlist
+    ensure_firewall_rules
+    persist_state
+    log SUCCESS "$entry was removed from user exceptions."
+}
+
+disable_blocking() {
+    local confirm="${1:-}"
+    if [[ "$confirm" != "--yes" && -t 0 ]]; then
+        read -r -p "Disable blocking and restore access now? [y/N]: " confirm
+        [[ "$confirm" == [yY] ]] || { log INFO "Cancelled."; return 0; }
+    fi
+    ensure_runtime
+    ensure_state_dir
+    touch "$DISABLED_FILE"
+    remove_firewall_rules
+    ensure_ipsets
+    ipset flush "$BLOCK_SET"
+    persist_state
+    log SUCCESS "Blocking is disabled, AS_Blocker was flushed, and access was restored."
+    log INFO "Automatic updates will skip until you choose 'Enable blocking'."
+}
+
+enable_blocking() {
+    rm -f "$DISABLED_FILE"
+    local profile="safe"
+    [[ -f "$PROFILE_FILE" ]] && profile=$(cat "$PROFILE_FILE")
+    apply_blocklist "$profile" 0
+}
+
+uninstall_all() {
+    local confirm="${1:-}"
+    if [[ "$confirm" != "--yes" && -t 0 ]]; then
+        read -r -p "Uninstall Hetzner Abuse, remove its rules, ipsets and cron job? [y/N]: " confirm
+        [[ "$confirm" == [yY] ]] || { log INFO "Cancelled."; return 0; }
+    fi
+    ensure_runtime
+    remove_firewall_rules
+    ipset destroy "$BLOCK_SET" 2>/dev/null || true
+    ipset destroy "$ALLOW_SET" 2>/dev/null || true
+    rm -f "$CRON_FILE" "$SYSTEMD_UNIT"
+    remove_legacy_cron
+    if command -v systemctl >/dev/null 2>&1; then
+        systemctl disable salarvand-hetzner-abuse.service >/dev/null 2>&1 || true
+        systemctl daemon-reload >/dev/null 2>&1 || true
+    fi
+    rm -rf "$STATE_DIR"
+    # Save other administrators' ipsets/rules, if any; our sets are already gone.
+    mkdir -p "$(dirname "$IPSET_CONF")" "$(dirname "$IPTABLES_RULES")"
+    ipset save > "$IPSET_CONF" 2>/dev/null || true
+    iptables-save > "$IPTABLES_RULES" 2>/dev/null || true
+    log SUCCESS "Hetzner Abuse was removed and the previous firewall access was restored."
+}
+
 show_menu() {
-    local COLOR_RESET='\033[0m'
-    local COLOR_BLUE='\033[0;34m'
-    local COLOR_GREEN='\033[0;32m'
-    local COLOR_RED='\033[0;31m'
+    local choice profile entry
     while true; do
         clear
-        echo -e "${COLOR_BLUE}=== IP Blocking Management Tool ===${COLOR_RESET}"
-        echo -e "${COLOR_BLUE}1.${COLOR_RESET} ${COLOR_GREEN}Block IP ranges now${COLOR_RESET}"
-        echo -e "${COLOR_BLUE}2.${COLOR_RESET} ${COLOR_GREEN}Setup automatic updates${COLOR_RESET}"
-        echo -e "${COLOR_BLUE}3.${COLOR_RESET} ${COLOR_GREEN}Exit${COLOR_RESET}"
+        echo -e "${BLUE}=== Salarvand Hetzner Abuse Manager ===${NC}"
+        echo -e "${GREEN}1)${NC} Apply blocklist now"
+        echo -e "${GREEN}2)${NC} Setup automatic updates"
+        echo -e "${BLUE}3)${NC} Show status and exceptions"
+        echo -e "${YELLOW}4)${NC} Remove an IP/range from blocking (add exception)"
+        echo -e "${YELLOW}5)${NC} Remove a user exception"
+        echo -e "${RED}6)${NC} Disable blocking / restore access"
+        echo -e "${GREEN}7)${NC} Enable blocking"
+        echo -e "${RED}8)${NC} Uninstall Hetzner Abuse"
+        echo -e "${BLUE}0)${NC} Exit"
         echo
-        read -p "Please select an option (1-3): " choice
-
-        case $choice in
+        read -r -p "Select an option (0-8): " choice
+        case "$choice" in
             1)
-                fetch_ip_ranges
-                block_ip_ranges
+                echo "Profiles: lite (small starter list), safe (recommended), full (all upstream entries)"
+                read -r -p "Profile [safe]: " profile
+                apply_blocklist "${profile:-safe}" 1
                 ;;
-            2)
-                setup_auto_updates
-                ;;
-            3)
-                log "INFO" "Exiting..."
-                exit 0
-                ;;
-            *)
-                log "WARNING" "Invalid option. Please try again."
-                sleep 1
-                ;;
+            2) setup_auto_updates ;;
+            3) show_status; read -r -p "Press Enter to return to the menu..." ;;
+            4) add_exception; read -r -p "Press Enter to return to the menu..." ;;
+            5) remove_exception; read -r -p "Press Enter to return to the menu..." ;;
+            6) disable_blocking; read -r -p "Press Enter to return to the menu..." ;;
+            7) enable_blocking; read -r -p "Press Enter to return to the menu..." ;;
+            8) uninstall_all; read -r -p "Press Enter to return to the menu..."; return 0 ;;
+            0) log INFO "Exiting..."; return 0 ;;
+            *) log WARNING "Invalid option."; sleep 1 ;;
         esac
     done
 }
 
-# Main execution
-main() {
-    check_root
-    install_dependencies
-    show_menu
+usage() {
+    cat <<'EOF'
+Usage:
+  Abuse.sh                                  Open the interactive manager
+  Abuse.sh --apply [--profile lite|safe|full] [--non-interactive]
+  Abuse.sh --update                         Refresh the installed profile (cron)
+  Abuse.sh --restore                        Restore saved ipsets/rules at boot
+  Abuse.sh --status                         Show current status
+  Abuse.sh --disable [--yes]                Flush blocking and restore access
+  Abuse.sh --uninstall [--yes]              Remove rules, ipsets, cron and state
+  Abuse.sh --add-exception IP[/CIDR]        Persistently allow an IP/range
+  Abuse.sh --remove-exception IP[/CIDR]     Remove a user exception
+  Abuse.sh --help                           Show this help
+
+The blocker only drops NEW outbound connections. Established return traffic,
+private/local networks, gateways, DNS and the current SSH client are protected.
+EOF
 }
 
-# Start script
-main
+main() {
+    local action="menu" profile="safe" non_interactive=0 assume_yes=""
+    local exception_entry=""
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --apply)
+                action="apply"
+                if [[ $# -ge 2 && "$2" != --* ]]; then profile="$2"; shift; fi
+                shift
+                ;;
+            --profile)
+                [[ $# -ge 2 ]] || { log ERROR "--profile requires lite, safe or full"; exit 2; }
+                profile="$2"
+                shift 2
+                ;;
+            --update) action="update"; shift ;;
+            --restore) action="restore"; shift ;;
+            --status) action="status"; shift ;;
+            --disable) action="disable"; shift ;;
+            --uninstall) action="uninstall"; shift ;;
+            --add-exception)
+                action="add-exception"
+                [[ $# -ge 2 ]] || { log ERROR "--add-exception requires an IP/CIDR"; exit 2; }
+                exception_entry="$2"
+                shift 2
+                ;;
+            --remove-exception)
+                action="remove-exception"
+                [[ $# -ge 2 ]] || { log ERROR "--remove-exception requires an IP/CIDR"; exit 2; }
+                exception_entry="$2"
+                shift 2
+                ;;
+            --non-interactive) non_interactive=1; shift ;;
+            --yes|-y) assume_yes="--yes"; shift ;;
+            --help|-h) usage; return 0 ;;
+            *)
+                log ERROR "Unknown option: $1"
+                usage
+                exit 2
+                ;;
+        esac
+    done
+
+    case "$action" in
+        menu)
+            require_root
+            install_dependencies
+            acquire_lock
+            show_menu
+            ;;
+        apply)
+            require_root
+            install_dependencies
+            acquire_lock
+            apply_blocklist "$profile" "$((1 - non_interactive))"
+            ;;
+        update)
+            require_root
+            ensure_runtime
+            acquire_lock
+            if [[ -f "$DISABLED_FILE" ]]; then
+                log INFO "Blocking is disabled; scheduled update skipped."
+                return 0
+            fi
+            [[ -f "$PROFILE_FILE" ]] && profile=$(cat "$PROFILE_FILE")
+            apply_blocklist "$profile" 0
+            ;;
+        restore)
+            acquire_lock
+            restore_state
+            ;;
+        status)
+            show_status
+            ;;
+        disable)
+            require_root
+            acquire_lock
+            disable_blocking "$assume_yes"
+            ;;
+        uninstall)
+            require_root
+            acquire_lock
+            uninstall_all "$assume_yes"
+            ;;
+        add-exception)
+            require_root
+            acquire_lock
+            add_exception "$exception_entry"
+            ;;
+        remove-exception)
+            require_root
+            acquire_lock
+            remove_exception "$exception_entry"
+            ;;
+    esac
+}
+
+if [[ "${AS_ABUSE_LIB:-0}" != "1" ]]; then
+    main "$@"
+fi
