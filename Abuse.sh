@@ -9,6 +9,7 @@ BLOCK_SET="${AS_ABUSE_BLOCK_SET:-AS_Blocker}"
 ALLOW_SET="${AS_ABUSE_ALLOW_SET:-AS_Allow}"
 IPSET_CONF="${AS_ABUSE_IPSET_CONF:-/etc/ipset.conf}"
 IPTABLES_RULES="${AS_ABUSE_IPTABLES_RULES:-/etc/iptables/rules.v4}"
+IP6TABLES_RULES="${AS_ABUSE_IP6TABLES_RULES:-${IPTABLES_RULES%.v4}.v6}"
 LOG_FILE="${AS_ABUSE_LOG_FILE:-/var/log/salarvand-hetzner-abuse.log}"
 LOCK_FILE="${AS_ABUSE_LOCK_FILE:-/run/lock/salarvand-hetzner-abuse.lock}"
 CRON_FILE="${AS_ABUSE_CRON_FILE:-/etc/cron.d/salarvand-hetzner-abuse}"
@@ -21,6 +22,9 @@ IP_LIST_BASE_URL="${AS_ABUSE_IP_LIST_BASE_URL:-https://raw.githubusercontent.com
 IP_LIST_URL="${AS_ABUSE_IP_LIST_URL:-$IP_LIST_BASE_URL/Ips.txt}"
 IP_LIST_LITE_URL="${AS_ABUSE_IP_LIST_LITE_URL:-$IP_LIST_BASE_URL/Ips-lite.txt}"
 IP_LIST_FULL_URL="${AS_ABUSE_IP_LIST_FULL_URL:-$IP_LIST_BASE_URL/Ips-full.txt}"
+EXCLUDE6_FILE="${AS_ABUSE_EXCLUDE6_FILE:-$STATE_DIR/exclude6.list}"
+ENABLE_IPV6="${AS_ABUSE_ENABLE_IPV6:-auto}"   # auto | 1 | 0
+ENABLE_FORWARD="${AS_ABUSE_ENABLE_FORWARD:-auto}"  # auto | 1 | 0
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -85,6 +89,74 @@ is_non_global_entry() {
             (( 10#$second >= 64 && 10#$second <= 127 )) && return 0
             ;;
         192.0.0.*|192.0.2.*|198.18.*|198.19.*|198.51.100.*|203.0.113.*) return 0 ;;
+        2001:db8:*) return 0 ;;
+    esac
+    return 1
+}
+
+valid_ipv6() {
+    local ip="${1:-}"
+    [[ -n "$ip" && "$ip" == *:* && "$ip" != *[!0-9a-fA-F:.]* ]] || return 1
+    [[ "$ip" == "::" ]] && return 0
+    [[ "$ip" != *:::* ]] || return 1
+    [[ "$ip" != :* || "$ip" == ::* ]] || return 1
+    [[ "$ip" != *: || "$ip" == *:: ]] || return 1
+    local -a groups
+    local count=0 compressed=0 g i empties=0
+    IFS=':' read -r -a groups <<<"$ip"
+    for ((i = 0; i < ${#groups[@]}; i++)); do
+        g="${groups[$i]}"
+        if [[ -z "$g" ]]; then
+            # empty groups come from "::"; only the first/last group may be a
+            # single empty one, and "::" itself may appear only once
+            if (( i == 0 || i == ${#groups[@]} - 1 )); then
+                empties=$((empties + 1))
+                (( empties <= 1 )) || return 1
+                [[ $ip == ::* || $ip == *:: ]] || return 1
+            else
+                (( compressed == 0 )) || return 1
+                compressed=1
+            fi
+            continue
+        fi
+        if [[ "$g" == *.* ]]; then
+            valid_ipv4 "$g" || return 1
+            count=$((count + 2))
+        else
+            [[ "$g" =~ ^[0-9a-fA-F]{1,4}$ ]] || return 1
+            count=$((count + 1))
+        fi
+    done
+    (( compressed || empties )) && compressed=1
+    if (( compressed )); then
+        (( count <= 7 ))
+    else
+        (( count == 8 ))
+    fi
+}
+
+normalize_entry6() {
+    local entry="${1//[[:space:]]/}"
+    local ip bits
+    [[ -n "$entry" ]] || return 1
+    if [[ "$entry" != */* ]]; then
+        entry="$entry/128"
+    fi
+    ip="${entry%/*}"
+    bits="${entry##*/}"
+    valid_ipv6 "$ip" || return 1
+    [[ "$bits" =~ ^[0-9]{1,3}$ ]] || return 1
+    (( 10#$bits <= 128 )) || return 1
+    printf '%s/%s\n' "$ip" "$((10#$bits))"
+}
+
+is_non_global_entry6() {
+    local entry="$1" ip="${1%/*}" bits="${1##*/}" ip_lc
+    [[ "$bits" =~ ^[0-9]+$ ]] || return 0
+    (( 10#$bits < 16 )) && return 0
+    ip_lc="${ip,,}"
+    case "$ip_lc" in
+        ::1|::|fe80*|fc*|fd*|ff*|2001:db8*) return 0 ;;
     esac
     return 1
 }
@@ -156,6 +228,11 @@ install_dependencies() {
         return 0
     fi
 
+    if ! compgen -G "/etc/apt/sources.list" >/dev/null && ! compgen -G "/etc/apt/sources.list.d/*" >/dev/null; then
+        log ERROR "No APT sources found under /etc/apt/sources.list(.d/)."
+        log ERROR "Install the missing packages by hand: ${missing[*]}"
+        return 1
+    fi
     log INFO "Missing packages: ${missing[*]}"
     apt_update_visible
     DEBIAN_FRONTEND=noninteractive apt-get install -y "${missing[@]}"
@@ -172,27 +249,118 @@ ensure_runtime() {
     done
 }
 
+# Download a list, reusing the last copy when the server says nothing changed
+# (ETag / Last-Modified). Returns 0 with the file filled, 3 when unchanged.
 fetch_ip_list() {
     local url="$1" destination="$2"
-    if ! curl -fsSL --retry 3 --retry-delay 2 "$url" -o "$destination"; then
-        log ERROR "Failed to download the IP list: $url"
+    local cache_dir="${STATE_DIR}/cache" etag_file last_mod_file body
+    local key
+    key=$(printf '%s' "$url" | md5sum | cut -d' ' -f1)
+    mkdir -p "$cache_dir"
+    etag_file="$cache_dir/$key.etag"
+    last_mod_file="$cache_dir/$key.lastmod"
+    body="$cache_dir/$key.body"
+
+    local -a cond=()
+    [[ -s $etag_file ]] && cond+=(-H "If-None-Match: $(cat "$etag_file")")
+    [[ -s $last_mod_file ]] && cond+=(-H "If-Modified-Since: $(cat "$last_mod_file")")
+
+    local headers status
+    headers=$(mktemp)
+    status=$(curl -sS -L --retry 3 --retry-delay 2 \
+        -D "$headers" -o "$body.tmp" -w '%{http_code}' \
+        ${cond[@]+"${cond[@]}"} "$url" 2>/dev/null) || status="000"
+
+    if [[ "$status" == "304" && -s $body ]]; then
+        cp -f "$body" "$destination"
+        rm -f "$body.tmp" "$headers"
+        log INFO "IP list not modified upstream; using the cached copy."
+        return 3
+    fi
+    if [[ "$status" != "200" || ! -s "$body.tmp" ]]; then
+        rm -f "$body.tmp" "$headers"
+        log ERROR "Failed to download the IP list: $url (HTTP $status)"
         return 1
     fi
+    mv -f "$body.tmp" "$body"
+    cp -f "$body" "$destination"
+    grep -i '^etag:' "$headers" | sed 's/^[^:]*: //;s/\r$//' > "$etag_file" || true
+    grep -i '^last-modified:' "$headers" | sed 's/^[^:]*: //;s/\r$//' > "$last_mod_file" || true
+    rm -f "$headers"
     if [[ ! -s "$destination" ]]; then
         log ERROR "The downloaded IP list is empty."
         return 1
     fi
 }
 
+ipv6_wanted() {
+    case "$ENABLE_IPV6" in
+        1) return 0 ;;
+        0) return 1 ;;
+        *) ipset list "$BLOCK_SET" -terse 2>/dev/null | grep -q 'family inet6' && return 0
+           [[ -f "$STATE_DIR/ipv6" ]] && return 0
+           return 1 ;;
+    esac
+}
+
+ipv6_available() {
+    command -v ip6tables >/dev/null 2>&1 && ipset help hash:net 2>/dev/null | grep -q inet6
+}
+
 ensure_ipsets() {
     ipset create "$BLOCK_SET" hash:net family inet -exist
     ipset create "$ALLOW_SET" hash:net family inet -exist
+    if ipv6_wanted && ipv6_available; then
+        ipset create "${BLOCK_SET}6" hash:net family inet6 -exist
+        ipset create "${ALLOW_SET}6" hash:net family inet6 -exist
+    fi
 }
 
 add_allow_entry() {
     local entry
     entry=$(normalize_entry "${1:-}") || return 1
     ipset add "$ALLOW_SET" "$entry" -exist
+}
+
+add_allow_entry6() {
+    local entry
+    entry=$(normalize_entry6 "${1:-}") || return 1
+    ipset add "${ALLOW_SET}6" "$entry" -exist
+}
+
+sync_allowlist6() {
+    ipv6_wanted && ipv6_available || return 0
+    ipset create "${ALLOW_SET}6" hash:net family inet6 -exist
+    local entry cidr nameserver
+    for entry in ::1/128 fe80::/10 fc00::/7 ff00::/8 2001:db8::/32; do
+        ipset add "${ALLOW_SET}6" "$entry" -exist || true
+    done
+    if command -v ip >/dev/null 2>&1; then
+        while read -r cidr; do
+            [[ -n "$cidr" ]] && ipset add "${ALLOW_SET}6" "$cidr" -exist || true
+        done < <(ip -6 -o addr show scope global 2>/dev/null | awk '{print $4}' || true)
+        while read -r cidr; do
+            [[ -n "$cidr" ]] && ipset add "${ALLOW_SET}6" "$cidr" -exist || true
+        done < <(ip -6 route show default 2>/dev/null | awk '{for (i=1; i<=NF; i++) if ($i == "via") print $(i+1) "/128"}' || true)
+    fi
+    if [[ -r /etc/resolv.conf ]]; then
+        while read -r nameserver; do
+            valid_ipv6 "$nameserver" && ipset add "${ALLOW_SET}6" "$nameserver/128" -exist || true
+        done < <(awk '/^[[:space:]]*nameserver[[:space:]]+/ {print $2}' /etc/resolv.conf 2>/dev/null || true)
+    fi
+    if [[ -n "${SSH_CONNECTION:-}" ]]; then
+        # SSH_CONNECTION has IPv6 fields in the middle when either side is v6
+        for cidr in $(awk '{print $1, $3}' <<<"$SSH_CONNECTION"); do
+            valid_ipv6 "$cidr" && ipset add "${ALLOW_SET}6" "$cidr/128" -exist || true
+        done
+    fi
+    if [[ -f "$EXCLUDE6_FILE" ]]; then
+        while read -r entry; do
+            entry="${entry%%#*}"
+            [[ -n "${entry//[[:space:]]/}" ]] || continue
+            add_allow_entry6 "$entry" || log WARNING "Ignored invalid IPv6 exception: $entry"
+        done < "$EXCLUDE6_FILE"
+    fi
 }
 
 sync_allowlist() {
@@ -244,109 +412,219 @@ sync_allowlist() {
             add_allow_entry "$entry" || log WARNING "Ignored invalid exception: $entry"
         done < "$EXCLUDE_FILE"
     fi
+    sync_allowlist6
+}
+
+# Chains that receive our rules: OUTPUT always, FORWARD when wanted.
+fw_chains() {
+    echo OUTPUT
+    case "$ENABLE_FORWARD" in
+        1) echo FORWARD ;;
+        0) ;;
+        *) [[ $(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo 0) == "1" ]] && echo FORWARD ;;
+    esac
 }
 
 remove_firewall_rules() {
     local -a allow_rule drop_rule
+    local chain
     allow_rule=(-m set --match-set "$ALLOW_SET" dst -j ACCEPT -m comment --comment 'Salarvand Hetzner Abuse allow')
     drop_rule=(-m set --match-set "$BLOCK_SET" dst -m conntrack --ctstate NEW -j DROP -m comment --comment 'Salarvand Hetzner Abuse block')
-    while iptables -C OUTPUT "${allow_rule[@]}" 2>/dev/null; do iptables -D OUTPUT "${allow_rule[@]}"; done
-    while iptables -C OUTPUT "${drop_rule[@]}" 2>/dev/null; do iptables -D OUTPUT "${drop_rule[@]}"; done
-    # Remove the legacy rule, which also dropped established response traffic.
-    while iptables -C OUTPUT -m set --match-set "$BLOCK_SET" dst -j DROP 2>/dev/null; do
-        iptables -D OUTPUT -m set --match-set "$BLOCK_SET" dst -j DROP
-    done
+    while read -r chain; do
+        [[ -n "$chain" ]] || continue
+        while iptables -C "$chain" "${allow_rule[@]}" 2>/dev/null; do iptables -D "$chain" "${allow_rule[@]}"; done
+        while iptables -C "$chain" "${drop_rule[@]}" 2>/dev/null; do iptables -D "$chain" "${drop_rule[@]}"; done
+        # Remove the legacy rule, which also dropped established response traffic.
+        while iptables -C "$chain" -m set --match-set "$BLOCK_SET" dst -j DROP 2>/dev/null; do
+            iptables -D "$chain" -m set --match-set "$BLOCK_SET" dst -j DROP
+        done
+    done < <(fw_chains)
+    remove_firewall_rules6
 }
 
 ensure_firewall_rules() {
     local -a allow_rule drop_rule
+    local chain
     allow_rule=(-m set --match-set "$ALLOW_SET" dst -j ACCEPT -m comment --comment 'Salarvand Hetzner Abuse allow')
     drop_rule=(-m set --match-set "$BLOCK_SET" dst -m conntrack --ctstate NEW -j DROP -m comment --comment 'Salarvand Hetzner Abuse block')
 
     # Reinsert in a fixed order so exceptions always precede the drop rule.
-    while iptables -C OUTPUT "${allow_rule[@]}" 2>/dev/null; do iptables -D OUTPUT "${allow_rule[@]}"; done
-    while iptables -C OUTPUT "${drop_rule[@]}" 2>/dev/null; do iptables -D OUTPUT "${drop_rule[@]}"; done
-    while iptables -C OUTPUT -m set --match-set "$BLOCK_SET" dst -j DROP 2>/dev/null; do
-        iptables -D OUTPUT -m set --match-set "$BLOCK_SET" dst -j DROP
-    done
+    while read -r chain; do
+        [[ -n "$chain" ]] || continue
+        while iptables -C "$chain" "${allow_rule[@]}" 2>/dev/null; do iptables -D "$chain" "${allow_rule[@]}"; done
+        while iptables -C "$chain" "${drop_rule[@]}" 2>/dev/null; do iptables -D "$chain" "${drop_rule[@]}"; done
+        while iptables -C "$chain" -m set --match-set "$BLOCK_SET" dst -j DROP 2>/dev/null; do
+            iptables -D "$chain" -m set --match-set "$BLOCK_SET" dst -j DROP
+        done
+        iptables -I "$chain" 1 "${allow_rule[@]}"
+        iptables -I "$chain" 2 "${drop_rule[@]}"
+    done < <(fw_chains)
+    ensure_firewall_rules6
+}
 
-    iptables -I OUTPUT 1 "${allow_rule[@]}"
-    iptables -I OUTPUT 2 "${drop_rule[@]}"
+ensure_firewall_rules6() {
+    ipv6_wanted && ipv6_available || return 0
+    local -a allow_rule drop_rule
+    local chain
+    allow_rule=(-m set --match-set "${ALLOW_SET}6" dst -j ACCEPT -m comment --comment 'Salarvand Hetzner Abuse allow')
+    drop_rule=(-m set --match-set "${BLOCK_SET}6" dst -m conntrack --ctstate NEW -j DROP -m comment --comment 'Salarvand Hetzner Abuse block')
+    while read -r chain; do
+        [[ -n "$chain" ]] || continue
+        while ip6tables -C "$chain" "${allow_rule[@]}" 2>/dev/null; do ip6tables -D "$chain" "${allow_rule[@]}"; done
+        while ip6tables -C "$chain" "${drop_rule[@]}" 2>/dev/null; do ip6tables -D "$chain" "${drop_rule[@]}"; done
+        ip6tables -I "$chain" 1 "${allow_rule[@]}" || true
+        ip6tables -I "$chain" 2 "${drop_rule[@]}" || true
+    done < <(fw_chains)
+}
+
+remove_firewall_rules6() {
+    ipv6_available || return 0
+    local -a allow_rule drop_rule
+    local chain
+    allow_rule=(-m set --match-set "${ALLOW_SET}6" dst -j ACCEPT -m comment --comment 'Salarvand Hetzner Abuse allow')
+    drop_rule=(-m set --match-set "${BLOCK_SET}6" dst -m conntrack --ctstate NEW -j DROP -m comment --comment 'Salarvand Hetzner Abuse block')
+    while read -r chain; do
+        [[ -n "$chain" ]] || continue
+        while ip6tables -C "$chain" "${allow_rule[@]}" 2>/dev/null; do ip6tables -D "$chain" "${allow_rule[@]}"; done
+        while ip6tables -C "$chain" "${drop_rule[@]}" 2>/dev/null; do ip6tables -D "$chain" "${drop_rule[@]}"; done
+    done < <(fw_chains)
 }
 
 persist_state() {
     mkdir -p "$(dirname "$IPSET_CONF")" "$(dirname "$IPTABLES_RULES")"
     ipset save > "$IPSET_CONF"
     iptables-save > "$IPTABLES_RULES"
+    if command -v ip6tables-save >/dev/null 2>&1; then
+        ip6tables-save > "$IP6TABLES_RULES" 2>/dev/null || true
+    fi
+}
+
+# Filter one downloaded list into "ipset restore" lines for one family.
+# Args: list-file family(4|6) out-file
+# Echoes "valid skipped total" on stdout.
+filter_list() {
+    local list="$1" family="$2" out="$3" entry norm
+    local valid=0 skipped=0 total=0
+    : > "$out"
+    while IFS= read -r entry || [[ -n "$entry" ]]; do
+        entry="${entry%%#*}"
+        entry="${entry//[[:space:]]/}"
+        [[ -n "$entry" ]] || continue
+        ((total += 1))
+        if [[ "$family" == "6" ]]; then
+            if ! norm=$(normalize_entry6 "$entry") || is_non_global_entry6 "$norm"; then
+                ((skipped += 1))
+                continue
+            fi
+        else
+            if ! norm=$(normalize_entry "$entry") || is_non_global_entry "$norm"; then
+                ((skipped += 1))
+                continue
+            fi
+        fi
+        printf 'add %s %s\n' "$1" "$norm" >> "$out"
+        ((valid += 1))
+    done < "$list"
+    echo "$valid $skipped $total"
 }
 
 apply_blocklist() {
-    local profile="${1:-safe}" interactive="${2:-1}" url tmp_list tmp_set entry
+    local profile="${1:-safe}" interactive="${2:-1}" url tmp_list entry
     local valid=0 skipped=0 total=0
+    local valid6=0 skipped6=0 total6=0 use_v6=0
 
     case "$profile" in
-        safe|full) url="$IP_LIST_URL" ;;
-        lite)      url="$IP_LIST_LITE_URL" ;;
-        custom)    url="$IP_LIST_FULL_URL" ;;
+        safe)   url="$IP_LIST_URL" ;;
+        lite)   url="$IP_LIST_LITE_URL" ;;
+        full|custom) url="$IP_LIST_FULL_URL" ;;
         *) log ERROR "Unknown profile: $profile"; return 2 ;;
     esac
-    if [[ "$profile" == "full" ]]; then
-        url="$IP_LIST_FULL_URL"
-    fi
 
     ensure_runtime
     ensure_state_dir
     sync_allowlist
 
     tmp_list=$(mktemp)
-    tmp_set="${BLOCK_SET}_tmp$$"
-    ipset destroy "$tmp_set" 2>/dev/null || true
-    ipset create "$tmp_set" hash:net family inet
-
     log INFO "Downloading the '$profile' IP list..."
-    if ! fetch_ip_list "$url" "$tmp_list"; then
-        ipset destroy "$tmp_set" 2>/dev/null || true
+    local fetch_rc=0
+    fetch_ip_list "$url" "$tmp_list" || fetch_rc=$?
+    if (( fetch_rc == 1 )); then
         rm -f "$tmp_list"
         return 1
     fi
+    if (( fetch_rc == 3 )) && { [[ -f "$PROFILE_FILE" ]] && [[ "$(cat "$PROFILE_FILE")" == "$profile" ]]; } \
+         && ipset list "$BLOCK_SET" -terse >/dev/null 2>&1; then
+        rm -f "$tmp_list"
+        log INFO "List unchanged and already applied; nothing to do."
+        return 0
+    fi
 
-    while IFS= read -r entry || [[ -n "$entry" ]]; do
-        entry="${entry%%#*}"
-        entry="${entry//[[:space:]]/}"
-        [[ -n "$entry" ]] || continue
-        ((total += 1))
-        if ! entry=$(normalize_entry "$entry"); then
-            ((skipped += 1))
-            continue
-        fi
-        if is_non_global_entry "$entry"; then
-            ((skipped += 1))
-            continue
-        fi
-        if ipset add "$tmp_set" "$entry" -exist 2>/dev/null; then
-            ((valid += 1))
-        else
-            ((skipped += 1))
-        fi
-    done < "$tmp_list"
+    if ipv6_wanted && ipv6_available; then
+        use_v6=1
+        ipset create "${BLOCK_SET}6" hash:net family inet6 -exist
+        ipset create "${ALLOW_SET}6" hash:net family inet6 -exist
+    fi
+
+    # Build both sets in temp storage, then swap them in atomically.
+    local tmp_set="${BLOCK_SET}_tmp$$" tmp_set6="${BLOCK_SET}6_tmp$$"
+    local restore_file tmp_restore
+    tmp_restore=$(mktemp)
+    ipset destroy "$tmp_set" 2>/dev/null || true
+    ipset create "$tmp_set" hash:net family inet
+
+    restore_file=$(mktemp)
+    read -r valid skipped total <<<"$(filter_list "$tmp_list" 4 "$restore_file")"
+    {
+        echo "create $tmp_set hash:net family inet -exist"
+        sed "s/^add [^ ]* /add $tmp_set /" "$restore_file"
+    } > "$tmp_restore"
+    ipset restore -exist < "$tmp_restore" 2>/dev/null || true
+    rm -f "$restore_file" "$tmp_restore"
+
+    if (( use_v6 )); then
+        ipset destroy "$tmp_set6" 2>/dev/null || true
+        ipset create "$tmp_set6" hash:net family inet6
+        restore_file=$(mktemp)
+        read -r valid6 skipped6 total6 <<<"$(filter_list "$tmp_list" 6 "$restore_file")"
+        tmp_restore=$(mktemp)
+        {
+            echo "create $tmp_set6 hash:net family inet6 -exist"
+            sed "s/^add [^ ]* /add $tmp_set6 /" "$restore_file"
+        } > "$tmp_restore"
+        ipset restore -exist < "$tmp_restore" 2>/dev/null || true
+        rm -f "$restore_file" "$tmp_restore"
+    fi
     rm -f "$tmp_list"
 
     if (( valid == 0 )); then
         log ERROR "No valid global IPv4 ranges were found; the active blocklist was not changed."
         ipset destroy "$tmp_set" 2>/dev/null || true
+        (( use_v6 )) && ipset destroy "$tmp_set6" 2>/dev/null
         return 1
     fi
+
+    # Re-count after restore: duplicates and overlapping nets collapse.
+    valid=$(ipset list "$tmp_set" -terse | awk -F: '/^Number of entries/ {gsub(/ /, "", $2); print $2}')
 
     # Atomic replacement: there is no flush window, and entries removed from
     # the upstream list disappear from the active set as well.
     ipset swap "$tmp_set" "$BLOCK_SET"
     ipset destroy "$tmp_set"
+    if (( use_v6 )); then
+        valid6=$(ipset list "$tmp_set6" -terse | awk -F: '/^Number of entries/ {gsub(/ /, "", $2); print $2}')
+        ipset swap "$tmp_set6" "${BLOCK_SET}6"
+        ipset destroy "$tmp_set6"
+        touch "$STATE_DIR/ipv6"
+    fi
     rm -f "$DISABLED_FILE"
     ensure_firewall_rules
     persist_state
     printf '%s\n' "$profile" > "$PROFILE_FILE"
 
-    log SUCCESS "Applied $valid ranges atomically ($skipped skipped, $total read)."
+    log SUCCESS "Applied $valid IPv4 ranges atomically ($skipped skipped, $total read)."
+    if (( use_v6 )); then
+        log SUCCESS "Applied $valid6 IPv6 ranges ($skipped6 skipped, $total6 read)."
+    fi
     log SUCCESS "Private/local/gateway/DNS/SSH-client exceptions and established return traffic are protected."
     if [[ "$interactive" == "1" && -t 0 ]]; then
         read -r -p "Press Enter to return to the menu..."
@@ -404,12 +682,12 @@ setup_auto_updates() {
     cat > "$CRON_FILE" <<EOF
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-*/10 * * * * root $flock_bin -n $LOCK_FILE /bin/bash $INSTALLED_SCRIPT --update >> $LOG_FILE 2>&1
+17 */6 * * * root $flock_bin -n $LOCK_FILE /bin/bash $INSTALLED_SCRIPT --update >> $LOG_FILE 2>&1
 EOF
     chmod 644 "$CRON_FILE"
     remove_legacy_cron
     write_systemd_service
-    log SUCCESS "Automatic updates are enabled every 10 minutes with atomic list replacement."
+    log SUCCESS "Automatic updates are enabled every 6 hours (offset minute 17) with atomic list replacement."
     log INFO "Updater log: $LOG_FILE"
     if [[ -t 0 ]]; then
         read -r -p "Press Enter to return to the menu..."
@@ -424,11 +702,15 @@ restore_state() {
         remove_firewall_rules
         ensure_ipsets
         ipset flush "$BLOCK_SET"
+        ipset flush "${BLOCK_SET}6" 2>/dev/null || true
         log INFO "Hetzner Abuse blocking is disabled; access remains restored."
         return 0
     fi
     if [[ -s "$IPSET_CONF" ]]; then
         ipset restore -exist < "$IPSET_CONF"
+    fi
+    if [[ -s "$IP6TABLES_RULES" ]] && command -v ip6tables-restore >/dev/null 2>&1; then
+        ip6tables-restore < "$IP6TABLES_RULES" 2>/dev/null || true
     fi
     ensure_ipsets
     sync_allowlist
@@ -445,13 +727,16 @@ show_status() {
         allow_count=$(ipset list "$ALLOW_SET" -terse | awk -F: '/^Number of entries/ {gsub(/ /, "", $2); print $2}')
     fi
     [[ -f "$PROFILE_FILE" ]] && profile=$(cat "$PROFILE_FILE")
-    [[ -f "$CRON_FILE" ]] && auto="enabled (every 10 minutes)"
+    [[ -f "$CRON_FILE" ]] && auto="enabled (every 6 hours)"
     [[ -f "$DISABLED_FILE" ]] && state="disabled"
 
     echo -e "${BLUE}=== Hetzner Abuse Status ===${NC}"
     echo "State:                 $state"
     echo "Profile:               $profile"
     echo "Blocked ranges:        $block_count"
+    if ipset list "${BLOCK_SET}6" -terse >/dev/null 2>&1; then
+        echo "Blocked ranges (IPv6): $(ipset list "${BLOCK_SET}6" -terse | awk -F: '/^Number of entries/ {gsub(/ /, "", $2); print $2}')"
+    fi
     echo "Allowed exceptions:    $allow_count"
     echo "Automatic updates:     $auto"
     echo "Exceptions file:       $EXCLUDE_FILE"
@@ -523,6 +808,7 @@ disable_blocking() {
     remove_firewall_rules
     ensure_ipsets
     ipset flush "$BLOCK_SET"
+    ipset flush "${BLOCK_SET}6" 2>/dev/null || true
     persist_state
     log SUCCESS "Blocking is disabled, AS_Blocker was flushed, and access was restored."
     log INFO "Automatic updates will skip until you choose 'Enable blocking'."
@@ -543,8 +829,11 @@ uninstall_all() {
     fi
     ensure_runtime
     remove_firewall_rules
+    remove_firewall_rules6
     ipset destroy "$BLOCK_SET" 2>/dev/null || true
     ipset destroy "$ALLOW_SET" 2>/dev/null || true
+    ipset destroy "${BLOCK_SET}6" 2>/dev/null || true
+    ipset destroy "${ALLOW_SET}6" 2>/dev/null || true
     rm -f "$CRON_FILE" "$SYSTEMD_UNIT"
     remove_legacy_cron
     if command -v systemctl >/dev/null 2>&1; then
@@ -556,13 +845,14 @@ uninstall_all() {
     mkdir -p "$(dirname "$IPSET_CONF")" "$(dirname "$IPTABLES_RULES")"
     ipset save > "$IPSET_CONF" 2>/dev/null || true
     iptables-save > "$IPTABLES_RULES" 2>/dev/null || true
+    ip6tables-save > "$IP6TABLES_RULES" 2>/dev/null || true
     log SUCCESS "Hetzner Abuse was removed and the previous firewall access was restored."
 }
 
 show_menu() {
     local choice profile entry
     while true; do
-        clear
+        [[ -t 1 ]] && clear
         echo -e "${BLUE}=== Salarvand Hetzner Abuse Manager ===${NC}"
         echo -e "${GREEN}1)${NC} Apply blocklist now"
         echo -e "${GREEN}2)${NC} Setup automatic updates"

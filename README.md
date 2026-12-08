@@ -18,8 +18,8 @@ nبودن ابزارها، `ipset`، `iptables`، `curl`، `flock` و `iproute2`
   نیست.
 - `Ips.txt`: فهرست پیش‌فرض `safe`؛ رنج‌های non-global و multicast از آن حذف
   شده‌اند.
-- `Ips-full.txt`: فهرست کامل upstream برای reference و استفاده با پروفایل
-  `full`.
+- `Ips-full.txt`: کامل‌ترین فهرست برای پروفایل `full` (فعلاً همان `Ips.txt`)؛
+  با `build-lists.sh` از منبع خام ساخته می‌شود.
 
 حتی در پروفایل `full` نیز اسکریپت رنج‌های private/non-global، پیشوندهای بسیار
 گسترده، شبکه local، gateway، DNS و SSH client فعلی را مسدود نمی‌کند.
@@ -37,6 +37,15 @@ nبودن ابزارها، `ipset`، `iptables`، `curl`، `flock` و `iproute2`
 - استثناها در `exclude.list` ذخیره می‌شوند و با update خودکار حذف نمی‌شوند.
 - برای حذف یک IP از دل یک رنج مسدود، از گزینه **Add exception** استفاده کنید؛
   لازم نیست کل ipset را flush کنید.
+- **IPv6** هم مسدود می‌شود (`AS_Blocker6` / `AS_Allow6` + `ip6tables`) وقتی
+  سیستم IPv6 داشته باشد؛ رنج‌های local/gateway/DNS/SSH هم در allowlist شش قرار
+  می‌گیرند. با `AS_ABUSE_ENABLE_IPV6=1` یا `=0` می‌توان اجباری خاموش/روشن کرد.
+- اگر `ip_forward` روشن باشد، همان قوانین روی زنجیره **FORWARD** هم نصب می‌شوند
+  (override با `AS_ABUSE_ENABLE_FORWARD=1|0`).
+- دانلود لیست با **ETag/If-Modified-Since** کش می‌شود؛ اگر upstream تغییری
+  نداشته باشد، عملیات صفر می‌شود.
+- update خودکار هر **۶ ساعت** اجرا می‌شود (قبلاً هر ۱۰ دقیقه بود) و اگر لیست
+  تغییر نکرده باشد کاری انجام نمی‌دهد.
 
 ## منو
 
@@ -69,6 +78,32 @@ sudo bash Abuse.sh --status
 sudo bash Abuse.sh --restore
 sudo bash Abuse.sh --uninstall --yes
 ```
+
+## ساخت لیست‌ها و تست
+
+لیست‌ها با `build-lists.sh` از هر منبع متنی/URL ساخته می‌شوند؛ همان فیلترهای
+زمان اجرای `Abuse.sh` (IPv4 معتبر، فقط رنج‌های global) روی آن‌ها اجرا، بعد
+یکتا و مرتب می‌شوند:
+
+```bash
+# ساخت مجدد سه لیست از یک منبع خام
+./build-lists.sh raw-abuse-list.txt
+# یا از URL
+./build-lists.sh https://example.com/raw.txt
+
+# فقط بررسی سازگاری لیست‌های committed (بدون تغییر)
+./build-lists.sh --check
+```
+
+`Ips.txt` و `Ips-full.txt` یکی هستند (فیلتر غیر-global در زمان اجرا هم انجام
+می‌شود) و `Ips-lite.txt` ۲۵۶ ورودی اول است. تست‌ها بدون root:
+
+```bash
+bash tests/abuse_test.sh
+```
+
+CI (`.github/workflows/ci.yml`) روی هر push همین تست‌ها، `--check` و
+ShellCheck را اجرا می‌کند.
 
 ## مسیرها و عیب‌یابی
 

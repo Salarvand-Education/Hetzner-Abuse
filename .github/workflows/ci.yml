@@ -1,0 +1,22 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Syntax check
+        run: bash -n Abuse.sh && bash -n build-lists.sh
+      - name: Unit tests
+        run: bash tests/abuse_test.sh
+      - name: List consistency
+        run: bash build-lists.sh --check
+      - name: ShellCheck
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq shellcheck
+          shellcheck -S warning Abuse.sh build-lists.sh tests/abuse_test.sh
